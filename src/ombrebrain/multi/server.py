@@ -50,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             h = self.headers
+            if h.get("MCP-Protocol-Version", VERSIONS[-1]) not in VERSIONS:
+                return self.reply(400)
             require("Origin" not in h and self.path in ("/mcp", "/v1/session"))
             require(len(h.get_all("Authorization", [])) == 1 and h["Authorization"].startswith("Bearer "))
             require(

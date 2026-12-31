@@ -320,3 +320,93 @@ class Service(unittest.TestCase):
             [sys.executable, "-m", "ombrebrain.multi", "--db", self.s.path, "drain"], text=True, capture_output=True
         )
         self.assertEqual(a.stdout.strip(), "0")
+
+    def test_no_unbound_tools(self):
+        import http.client
+        import json
+
+        c = self.direct(self.x)
+        for path, headers in [
+            ("/mcp", {"MCP-Protocol-Version": "invalid"}),
+            ("/mcp", {"Origin": "https://invalid.example"}),
+            ("/dashboard", {}),
+        ]:
+            from contextlib import closing
+
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port)) as conn:
+                conn.request(
+                    "POST",
+                    path,
+                    json.dumps({"jsonrpc": "2.0", "method": "tools/list", "id": 1}),
+                    {"Authorization": "Bearer " + c.token, "Content-Type": "application/json", **headers},
+                )
+                self.assertIn(conn.getresponse().status, (400, 403))
+        for args in ({"domain": "x"}, {"metadata": {"uid": "x"}}, {"user_id": self.y}, {"room": "x"}):
+            with self.assertRaises(PermissionError):
+                c.call("hold", content=self.secret, **args)
+
+    def test_standard_sdk(self):
+        import asyncio
+        import json
+        import httpx
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        async def probe():
+            account = self.direct(self.x)
+            async with httpx.AsyncClient(headers={"Authorization": "Bearer " + account.token}, trust_env=False) as http:
+                async with streamable_http_client(f"http://127.0.0.1:{self.port}/mcp", http_client=http) as (
+                    reader,
+                    writer,
+                    _,
+                ):
+                    async with ClientSession(reader, writer) as c:
+                        await c.initialize()
+                        self.assertIn("hold", [t.name for t in (await c.list_tools()).tools])
+                        saved = await c.call_tool("hold", {"content": self.secret})
+                        self.assertFalse(saved.isError)
+                        key = json.loads(saved.content[0].text)["id"]
+                        http.headers["Authorization"] = "Bearer " + self.direct(self.y).token
+                        self.assertTrue((await c.call_tool("read", {"id": key})).isError)
+                        self.assertNotIn(self.secret, str(await c.call_tool("breath", {})))
+
+        asyncio.run(probe())
+
+    def test_namespaces(self):
+        from ombrebrain.multi.client import exchange
+
+        def session(agent, p):
+            key, token = self.s.gateway(agent, "net", "same")
+            b, proof = self.s.invite(key, p, "same", "direct")
+            self.client(self.s.issue(agent, p)[1]).call("confirm", proof=proof)
+            return exchange(token, "net", "same", "same", "direct", self.port)
+
+        other = self.s.workspace("lab")
+        alpha = session(self.a, self.x)
+        beta = session(self.s.agent(other, "guide"), self.s.person(other, "guest"))
+        gamma = session(self.s.agent(self.w, "guide"), self.x)
+        private = alpha.call("hold", content=self.secret)["id"]
+        for c in (beta, gamma):
+            for name in ("breath", "today", "export", "feel", "promises", "relationships", "archived"):
+                self.assertNotIn(self.secret, str(c.call(name)))
+            for action in ("read", "related", "archive", "forget"):
+                with self.assertRaises(PermissionError):
+                    c.call(action, id=private)
+        self.assertEqual(alpha.call("read", id=private)["content"], self.secret)
+
+    def test_expired_session(self):
+        from ombrebrain.multi.client import exchange
+
+        k, t = self.s.gateway(self.a, "platform", "bot")
+        r = self.group()
+        _, code = self.s.invite(k, self.x, "guest", "g", r)
+        self.direct(self.x).call("confirm", proof=code)
+        g = exchange(t, "platform", "bot", "guest", "g", self.port)
+        with self.s.tx() as db:
+            db.execute("UPDATE session SET expires=0")
+        with self.assertRaises(PermissionError):
+            g.tools()
+        self.s.leave(r, self.x)
+        self.s.join(r, self.x)
+        with self.assertRaises(PermissionError):
+            exchange(t, "platform", "bot", "guest", "g", self.port)

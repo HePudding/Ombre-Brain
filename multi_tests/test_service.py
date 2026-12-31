@@ -171,3 +171,55 @@ class Service(unittest.TestCase):
         self.assertNotIn(
             "winter", str(self.client(self.s.issue(self.s.agent(self.w, "guide"), self.x)[1]).call("agent_preference"))
         )
+
+    def test_legacy(self):
+        self.assertIsNotNone(find_spec("ombrebrain.multi.legacy"))
+        from ombrebrain.multi.legacy import migrate, restore
+        from ombrebrain.multi.db import Store
+
+        src = self.dir / "buckets"
+        src.mkdir()
+        p = src / "one.md"
+        p.write_text("---\nid: note1\ncreated: 2020-01-02T00:00:00+00:00\n---\n" + self.secret)
+        x = self.direct(self.x)
+        y = self.direct(self.y)
+        self.assertEqual(migrate(self.s, src)["unknown"], 1)
+        backup = self.dir / "before.db"
+        self.assertEqual(migrate(self.s, src, backup=backup)["unknown"], 1)
+        self.assertNotIn(self.secret, str(x.call("export")))
+        r = migrate(self.s, src, self.a, self.x, backup=self.dir / "second.db")
+        self.assertEqual(r["inserted"], 1)
+        self.assertEqual(migrate(self.s, src, self.a, self.x, backup=self.dir / "third.db")["existing"], 1)
+        self.assertEqual(len(x.call("export")["items"]), 1)
+        self.assertNotIn(self.secret, str(y.call("export")))
+        with self.assertRaises(PermissionError):
+            migrate(self.s, src, self.a, self.y, backup=self.dir / "wrong.db")
+        restore(backup, self.dir / "restored.db")
+        old = Store(self.dir / "restored.db")
+        self.assertFalse(old.call(x.token, "export", {})["items"])
+        e = x.call("export")["items"][0]
+        self.assertEqual(e["content"], self.secret)
+        self.assertLess(e["created"], 1700000000)
+        x.call("forget", id=e["id"])
+        self.assertEqual(migrate(self.s, src, self.a, self.x, backup=self.dir / "fourth.db")["existing"], 1)
+        self.assertFalse(x.call("export")["items"])
+
+    def test_cli(self):
+        import subprocess
+        import sys
+
+        def cli(*args):
+            r = subprocess.run(
+                [sys.executable, "-m", "ombrebrain.multi", "--db", self.s.path, *args], capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout.strip()
+
+        where = self.dir / "client.key"
+        k = cli("issue", self.a, self.x, "--out", where)
+        self.assertEqual(where.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(where.read_text().strip(), k)
+        self.assertIn("items", cli("call", where, "breath", "--port", str(self.port)))
+        cli("revoke", k)
+        with self.assertRaises(PermissionError):
+            self.client(where.read_text().strip())

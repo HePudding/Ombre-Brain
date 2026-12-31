@@ -20,7 +20,7 @@ TOOLS = {
     "confirm": ("Confirm a personally verified account invitation in a direct client only.", {"proof": 64}),
     "hold": ("Store one experience in this channel.", {"content": 8192, "kind": -16, "subject": -32, "feeling": -256}),
     "read": ("Read one visible memory.", {"id": 32}),
-    "breath_search": ("Search this channel.", {"query": 512}),
+    "breath_search": ("Search this channel.", {"query": 512, "mode": -8}),
 }
 
 

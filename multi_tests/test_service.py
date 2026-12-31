@@ -223,3 +223,100 @@ class Service(unittest.TestCase):
         cli("revoke", k)
         with self.assertRaises(PermissionError):
             self.client(where.read_text().strip())
+
+    def test_embeddings(self):
+        self.assertIsNotNone(find_spec("ombrebrain.multi.vectors"))
+        from ombrebrain.multi.vectors import drain, validate_batch
+        from ombrebrain.multi.db import Store
+
+        class Synthetic:
+            ready = True
+            identity = "synthetic"
+            calls = []
+
+            def approved(self, text):
+                return text in ("birch", "wood", "ocean", "cloud")
+
+            def embed(self, texts):
+                self.calls.extend(texts)
+                return [
+                    [float(t in ("birch", "wood")), float(t not in ("birch", "wood"))] + [0.0] * 4094 for t in texts
+                ]
+
+        model = Synthetic()
+        self.s.embedding = model
+        x = self.direct(self.x)
+        y = self.direct(self.y)
+        x.call("hold", content=self.secret)
+        first = x.call("hold", content="birch")["id"]
+        x.call("hold", content="ocean")
+        cred, t = self.s.issue(self.a, self.y)
+        self.client(t).call("hold", content="cloud")
+        self.s.revoke(cred)
+        resumed = Store(self.s.path, model)
+        self.assertEqual(drain(resumed), 2)
+        self.assertNotIn("cloud", model.calls)
+        self.assertNotIn(self.secret, model.calls)
+        self.assertFalse(y.call("breath_search", query="wood")["items"])
+        data = x.call("breath_search", query="wood")
+        self.assertEqual(data["mode"], "vector+literal")
+        self.assertEqual(data["items"][0]["id"], first)
+        self.assertEqual(data["items"][0]["similarity"], 1.0)
+        self.assertEqual(data["dimensions"], 4096)
+        self.assertFalse(x.call("breath_search", query="wood", mode="literal")["items"])
+        x.call("forget", id=first)
+        self.assertFalse(x.call("breath_search", query="wood")["items"])
+        self.assertEqual(drain(resumed), 0)
+        with self.s.tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM vector").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM job").fetchone()[0], 0)
+        for payload in ([], [{"index": 0, "embedding": [float("nan")]}], [{"index": 1, "embedding": [1]}]):
+            with self.assertRaises(ValueError):
+                validate_batch(payload, 1)
+
+    def test_failure_recovery(self):
+        from ombrebrain.multi.vectors import drain
+
+        class Offline:
+            ready = False
+            identity = "synthetic"
+            broken = True
+
+            def approved(self, text):
+                return True
+
+            def embed(self, texts):
+                if self.broken:
+                    raise TimeoutError
+                return [[1.0, 2.0]]
+
+        self.s.embedding = m = Offline()
+        c = self.direct(self.x)
+        key = c.call("hold", content="test")["id"]
+        self.assertEqual(drain(self.s), 0)
+        m.ready = True
+        self.assertEqual(drain(self.s), 0)
+        self.assertEqual(c.call("breath_search", query="test")["items"][0]["id"], key)
+        self.assertEqual(drain(self.s), 0)
+        with self.s.tx() as db:
+            self.assertEqual(db.execute("SELECT tries FROM job").fetchone()[0], 1)
+            db.execute("UPDATE job SET due=0")
+        m.broken = False
+        self.assertEqual(drain(self.s), 1)
+        c.call("correct", id=key, content="changed")
+        c.call("archive", id=key)
+        with self.s.tx() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM vector").fetchone()[0], 0)
+        self.assertEqual(drain(self.s), 0)
+        self.assertTrue(hasattr(self.s, "reindex"))
+        self.s.reindex()
+        self.assertFalse(c.call("breath_search", query="changed")["items"])
+
+    def test_cli_drain(self):
+        import subprocess
+        import sys
+
+        a = subprocess.run(
+            [sys.executable, "-m", "ombrebrain.multi", "--db", self.s.path, "drain"], text=True, capture_output=True
+        )
+        self.assertEqual(a.stdout.strip(), "0")

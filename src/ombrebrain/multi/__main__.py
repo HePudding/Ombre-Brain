@@ -24,6 +24,8 @@ def main():
     sub = parser.add_subparsers(required=True, dest="action")
     commands = {
         "init": "",
+        "drain": "",
+        "reindex": "",
         "workspace": "name",
         "agent": "workspace name",
         "person": "workspace name",
@@ -82,7 +84,12 @@ def main():
         return restore(a.db, a.file)
     if cmd == "migrate":
         require(Path(a.db).is_file())
-    store = Store(a.db)
+    from .vectors import configured, drain
+
+    store = Store(a.db, configured() if cmd in ("serve", "drain") else None)
+    if cmd == "drain":
+        print(drain(store))
+        return
     if cmd == "init":
         return
     if cmd == "serve":

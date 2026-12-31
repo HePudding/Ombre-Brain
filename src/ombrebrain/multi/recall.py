@@ -21,7 +21,7 @@ def output(row):
     return item
 
 
-def operate(db, s, name, args):
+def operate(db, s, name, args, vector):
     if name == "agent_preference":
         row = db.execute("SELECT value FROM published WHERE agent=?", (s["agent"],)).fetchone()
         return {"value": row[0] if row else None}
@@ -99,15 +99,28 @@ def operate(db, s, name, args):
         now = time.time()
         for row in db.execute(sql, params):
             match = query in row["content"].casefold()
-            if not match:
+            from .vectors import similarity
+
+            sim = similarity(db, row["id"], vector) if vector is not None else None
+            if not match and (sim is None or sim < 0.25):
                 continue
             decay = 1 / (1 + max(0, now - row["created"]) / 604800)
             features = RetrievalFeatures(
-                lexical_similarity=float(bool(query)),
+                lexical_similarity=float(bool(query) and match),
+                semantic_similarity=sim or 0.0,
                 temporal_proximity=decay,
                 promise_relevance=float(row["kind"] == "promise"),
             )
             score = features.candidate_score(RetrievalWeights(temporal=0.15, promise=0.05))
-            yield score, row["seq"], output(row)
+            item = output(row)
+            if sim is not None:
+                item.update(similarity=sim, literal=match)
+            yield score, row["seq"], item
 
+    if vector is not None:
+        return {
+            "mode": "vector+literal",
+            "dimensions": len(vector),
+            "items": [it for _, _, it in heapq.nlargest(10, candidates())],
+        }
     return {"mode": "literal" if query else "recency", "items": [it for _, _, it in heapq.nlargest(10, candidates())]}

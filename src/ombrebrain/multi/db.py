@@ -24,6 +24,10 @@ CREATE INDEX IF NOT EXISTS by_agent_owner ON room(agent,owner);
 CREATE TABLE IF NOT EXISTS preference(agent TEXT REFERENCES agent,person TEXT REFERENCES person,scope TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(agent,person,scope));
 CREATE TABLE IF NOT EXISTS published(agent TEXT PRIMARY KEY REFERENCES agent,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS legacy(key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,agent TEXT REFERENCES agent,person TEXT REFERENCES person,linked TEXT REFERENCES event(id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS profile(slot INTEGER PRIMARY KEY CHECK(slot=1),identity TEXT NOT NULL,dimensions INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vector(event TEXT PRIMARY KEY REFERENCES event(id) ON DELETE CASCADE,payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS job(event TEXT PRIMARY KEY REFERENCES event(id) ON DELETE CASCADE,nonce TEXT NOT NULL,member TEXT NOT NULL REFERENCES member,issuer TEXT NOT NULL,source TEXT NOT NULL,identity TEXT NOT NULL,tries INTEGER NOT NULL DEFAULT 0,due REAL NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS due_job ON job(identity,due);
 CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,room TEXT NOT NULL REFERENCES room,speaker TEXT NOT NULL REFERENCES person,content TEXT NOT NULL,created REAL NOT NULL,
 kind TEXT NOT NULL,subject TEXT REFERENCES person,feeling TEXT,source TEXT NOT NULL,archived INTEGER NOT NULL DEFAULT 0,modified REAL);
 CREATE INDEX IF NOT EXISTS chronology ON event(room,seq);
@@ -51,7 +55,8 @@ def one(db, sql, *args):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, embedding=None):
+        self.embedding = embedding
         self.path = Path(path)
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         require(not self.path.is_symlink())
@@ -204,20 +209,37 @@ class Store:
             (key, s["room"], s["person"], content, time.time(), kind, subject, feeling, s["source"]),
         )
         db.execute("INSERT INTO audience SELECT id,? FROM member WHERE room=? AND ended IS NULL", (key, s["room"]))
-        return {"id": key}
+        from .vectors import enqueue
+
+        queued = enqueue(self.embedding, db, s, key, content) if s["source"] != "legacy" else False
+        return {"id": key, "queued": queued}
 
     def call(self, token, name, args):
         from .contract import validate
         from .recall import operate
 
+        from .vectors import query_vector, enqueue
+
         validate(name, args)
+        vector = None
+        if name == "breath_search":
+            require(args.get("mode", "auto") in ("auto", "literal"))
+            if args.get("mode") != "literal":
+                vector = query_vector(self, token, args["query"])
         with self.tx() as db:
             s = self.auth(db, token)
             if name == "confirm":
                 return self.confirm(db, s, args["proof"])
             if name == "hold":
                 return self.hold(db, s, **args)
-            return operate(db, s, name, args)
+            result = operate(db, s, name, args, vector)
+            if name in ("archive", "correct"):
+                key = args["id"]
+                db.execute("DELETE FROM job WHERE event=?", (key,))
+                db.execute("DELETE FROM vector WHERE event=?", (key,))
+                if name == "correct" and not one(db, "SELECT archived FROM event WHERE id=?", key)[0]:
+                    result["queued"] = enqueue(self.embedding, db, s, key, args["content"])
+            return result
 
     def group(self, agent, name):
         return self.create("INSERT INTO room VALUES (?,?,?,NULL)", agent, name)
@@ -253,3 +275,10 @@ class Store:
     def publish(self, agent, value):
         with self.tx() as db:
             db.execute("INSERT OR REPLACE INTO published VALUES (?,?)", (agent, value))
+
+    def reindex(self):
+        with self.tx() as db:
+            db.execute("REINDEX")
+            require(
+                one(db, "PRAGMA integrity_check")[0] == "ok" and not db.execute("PRAGMA foreign_key_check").fetchone()
+            )

@@ -115,3 +115,59 @@ class Service(unittest.TestCase):
         self.s.revoke(key)
         with self.assertRaises(PermissionError):
             new.tools()
+
+    def test_recall_lifecycle(self):
+        r = self.group()
+        x, y = [self.client(self.s.issue(self.a, p, r)[1]) for p in (self.x, self.y)]
+        alone = self.direct(self.x)
+        private = alone.call("hold", content=self.secret)["id"]
+        e = x.call("hold", content="I promised to visit", kind="promise", subject=self.y, feeling="calm")["id"]
+        seen = y.call("read", id=e)
+        self.assertEqual(seen["speaker"], self.x)
+        self.assertEqual(seen["subject"], self.y)
+        self.assertEqual(set(seen["present"]), {self.x, self.y})
+        for name in ("breath", "today", "feel", "promises", "relationships", "export"):
+            payload = y.call(name)
+            self.assertIn(e, str(payload))
+            self.assertNotIn(self.secret, str(payload))
+        with self.assertRaises(PermissionError):
+            y.call("forget", id=e)
+        with self.assertRaises(PermissionError):
+            y.call("correct", id=e, content="edited")
+        with self.assertRaises(PermissionError):
+            x.call("associate", id=e, other=private)
+        e2 = x.call("hold", content="I saw a bird")["id"]
+        x.call("associate", id=e, other=e2)
+        self.assertEqual(y.call("related", id=e)["items"][0]["id"], e2)
+        x.call("correct", id=e, content="I visited")
+        self.assertNotIn("promised", str(y.call("read", id=e)))
+        x.call("archive", id=e)
+        self.assertNotIn(e, str(y.call("breath")))
+        self.assertIn(e, str(x.call("archived")))
+        x.call("forget", id=e)
+        self.assertNotIn(e, str(x.call("export")))
+        self.assertFalse(x.call("related", id=e2)["items"])
+        with self.assertRaises(PermissionError):
+            y.call("read", id=e)
+
+    def test_consent(self):
+        a, b = self.group(), self.group()
+        x, y, z = [self.client(self.s.issue(self.a, p, r)[1]) for r, p in ((a, self.x), (b, self.x), (b, self.y))]
+        alone = self.direct(self.x)
+        alone.call("set_name", scope="shared", value="plain")
+        self.assertEqual(x.call("name")["value"], "plain")
+        self.assertNotEqual(z.call("name")["value"], "plain")
+        y.call("set_name", scope="here", value="river")
+        self.assertEqual(y.call("name")["value"], "river")
+        self.assertEqual(y.call("name", current="sea")["value"], "sea")
+        with self.assertRaises(PermissionError):
+            y.call("set_name", scope="shared", value="fail")
+        alone.call("clear_name", scope="shared")
+        self.assertEqual(x.call("name")["value"], "guest")
+        y.call("clear_name", scope="here")
+        self.assertEqual(y.call("name")["value"], "guest")
+        self.s.publish(self.a, "I prefer winter")
+        self.assertEqual(x.call("agent_preference"), z.call("agent_preference"))
+        self.assertNotIn(
+            "winter", str(self.client(self.s.issue(self.s.agent(self.w, "guide"), self.x)[1]).call("agent_preference"))
+        )

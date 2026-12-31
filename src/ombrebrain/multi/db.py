@@ -18,7 +18,13 @@ CREATE TABLE IF NOT EXISTS binding(id TEXT PRIMARY KEY,gateway TEXT NOT NULL REF
 CREATE UNIQUE INDEX IF NOT EXISTS one_binding ON binding(gateway,account,channel) WHERE confirmed IS NOT NULL AND ended IS NULL;
 CREATE TABLE IF NOT EXISTS session(digest TEXT PRIMARY KEY,binding TEXT NOT NULL REFERENCES binding,expires REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS expiry ON session(expires);
-CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,room TEXT NOT NULL REFERENCES room,speaker TEXT NOT NULL REFERENCES person,content TEXT NOT NULL,created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS edge(src TEXT REFERENCES event(id) ON DELETE CASCADE,dst TEXT REFERENCES event(id) ON DELETE CASCADE,PRIMARY KEY(src,dst));
+CREATE INDEX IF NOT EXISTS reverse_link ON edge(dst);
+CREATE INDEX IF NOT EXISTS by_agent_owner ON room(agent,owner);
+CREATE TABLE IF NOT EXISTS preference(agent TEXT REFERENCES agent,person TEXT REFERENCES person,scope TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(agent,person,scope));
+CREATE TABLE IF NOT EXISTS published(agent TEXT PRIMARY KEY REFERENCES agent,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,room TEXT NOT NULL REFERENCES room,speaker TEXT NOT NULL REFERENCES person,content TEXT NOT NULL,created REAL NOT NULL,
+kind TEXT NOT NULL,subject TEXT REFERENCES person,feeling TEXT,source TEXT NOT NULL,archived INTEGER NOT NULL DEFAULT 0,modified REAL);
 CREATE INDEX IF NOT EXISTS chronology ON event(room,seq);
 CREATE TABLE IF NOT EXISTS audience(member TEXT REFERENCES member,event TEXT REFERENCES event(id) ON DELETE CASCADE, PRIMARY KEY(member,event));
 """
@@ -187,17 +193,21 @@ class Store:
             member,
         )
 
-    def hold(self, db, s, content):
+    def hold(self, db, s, content, kind="episode", subject=None, feeling=None):
+        require(kind in ("episode", "promise", "preference", "reflection", "relation"))
+        if subject:
+            one(db, "SELECT 1 FROM member WHERE person=? AND room=? AND ended IS NULL", subject, s["room"])
         key = uid()
         db.execute(
-            "INSERT INTO event(id,room,speaker,content,created) VALUES (?,?,?,?,?)",
-            (key, s["room"], s["person"], content, time.time()),
+            "INSERT INTO event(id,room,speaker,content,created,kind,subject,feeling,source) VALUES (?,?,?,?,?,?,?,?,?)",
+            (key, s["room"], s["person"], content, time.time(), kind, subject, feeling, s["source"]),
         )
         db.execute("INSERT INTO audience SELECT id,? FROM member WHERE room=? AND ended IS NULL", (key, s["room"]))
         return {"id": key}
 
     def call(self, token, name, args):
         from .contract import validate
+        from .recall import operate
 
         validate(name, args)
         with self.tx() as db:
@@ -206,18 +216,7 @@ class Store:
                 return self.confirm(db, s, args["proof"])
             if name == "hold":
                 return self.hold(db, s, **args)
-            sql = "SELECT e.id,e.content,e.speaker,e.created FROM audience a JOIN event e ON e.id=a.event WHERE a.member=? AND e.room=?"
-            if name == "read":
-                return dict(one(db, sql + " AND e.id=?", s["id"], s["room"], args["id"]))
-            return {
-                "items": [
-                    dict(x)
-                    for x in db.execute(
-                        sql + " AND instr(lower(content),lower(?)) ORDER BY seq DESC LIMIT 10",
-                        (s["id"], s["room"], args["query"]),
-                    )
-                ]
-            }
+            return operate(db, s, name, args)
 
     def group(self, agent, name):
         return self.create("INSERT INTO room VALUES (?,?,?,NULL)", agent, name)
@@ -249,3 +248,7 @@ class Store:
                 db.execute("UPDATE credential SET dead=1 WHERE id=?", (key,)).rowcount
                 or db.execute("UPDATE gateway SET dead=1 WHERE id=?", (key,)).rowcount
             )
+
+    def publish(self, agent, value):
+        with self.tx() as db:
+            db.execute("INSERT OR REPLACE INTO published VALUES (?,?)", (agent, value))

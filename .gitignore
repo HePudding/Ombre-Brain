@@ -88,3 +88,9 @@ tmp_hnf1_pas_pair_smoke_*/
 coverage.xml
 .coverage
 htmlcov/
+# Local state for multi-user mode
+/state/
+*.key
+*.proof
+*.db-*
+*.sqlite*

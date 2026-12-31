@@ -1,3 +1,59 @@
+# Ombre Brain · 多人版 v1
+
+基于 [Ombre Brain](https://github.com/P0luz/Ombre-Brain) 3.6.14，保留 MIT 许可与署名。一个服务、一个 MCP 地址，多工作区、多 Agent、独立私聊和成员共同记忆。**默认无外部模型、无后台定时请求，不启用旧管理面板。** [架构、授权表、迁移和限制](docs/MULTI.md)。原单用户模式见下半部，多人环境模板在 `multi/.env.example`，根目录模板仍属单用户版。
+
+## 五分钟运行（Python 3.12–3.14、SQLite，POSIX shell）
+
+从仓库根目录执行。基本服务和示例只需标准库。凭据写入独占新建的文件；不要把内容粘到聊天或提交。
+
+```sh
+umask 077
+export PYTHONPATH=src
+ob() { python -m ombrebrain.multi "$@"; }
+ob init
+w=$(ob workspace demo)
+a=$(ob agent "$w" guide)
+x=$(ob person "$w" guest)
+y=$(ob person "$w" guest)
+g=$(ob group "$a" garden)
+ob join "$g" "$x"
+ob join "$g" "$y"
+k=$(ob issue "$a" "$x" --out state/x.key)
+ob issue "$a" "$y" --out state/y.key
+ob issue "$a" "$x" --room "$g" --out state/gx.key
+ob issue "$a" "$y" --room "$g" --out state/gy.key
+ob serve
+```
+
+保持第一终端运行。第二终端在同目录执行：
+
+```sh
+export PYTHONPATH=src
+ob() { python -m ombrebrain.multi "$@"; }
+printf '%s' '{"content":"I remember a private walk"}' | ob call state/x.key hold --stdin
+ob call state/y.key breath
+printf '%s' '{"content":"We planted a tree","kind":"episode"}' | ob call state/gx.key hold --stdin
+printf '%s' '{"query":"tree"}' | ob call state/gy.key breath_search --stdin
+```
+
+第二行 `items` 应为空，最后一行应命中。普通客户端选 Streamable HTTP，`http://127.0.0.1:8765/mcp`，从其安全凭据存储加载单个文件的值作为 Bearer。切换人或房间即换凭据。Ctrl-C 停服，用同一 `ob serve` 恢复；不要重复初始化示例账户。
+
+## 独立复现
+
+```sh
+export PYTHONPATH=src
+python -S multi_tests/acceptance.py
+python -m venv .venv
+.venv/bin/python -m pip install -r multi_tests/requirements.txt
+.venv/bin/python -m unittest discover -s multi_tests -v
+```
+
+第一条测量脚本启动真实子进程并交换网关短凭据，输出匿名 JSON（并发、正负召回、重启及 Linux 资源）。测试依赖含标准 MCP SDK 和合成向量所需的数值库，安装后测试不依赖网络厂商或密钥。容器路径：`docker compose -f compose.multi.yml up -d --build`，同一卷内通过 `docker compose -f compose.multi.yml exec memory python -m ombrebrain.multi ...` 运行上述管理命令，`--out` 改为 `/state/` 下文件；`down` 保留卷，勿加 `-v`。示例容器仅用于离线模式，不对公网开放。不要与本机示例争用端口。
+
+---
+
+## 以下为上游单用户说明，不是多人服务的启动步骤
+
 感谢开发组成员：Poluz、江乔生、Iris Wang、Moling、Wudy、KittyXu、万世、Zoey、昕（见 [AUTHORS.md](AUTHORS.md)）
 
 # Ombre Brain

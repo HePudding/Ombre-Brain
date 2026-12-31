@@ -1,0 +1,17 @@
+services:
+  memory:
+    build:
+      context: .
+      dockerfile: Dockerfile.multi
+    ports: ["127.0.0.1:8765:8765"]
+    volumes: ["state:/state"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    pids_limit: 64
+    networks: [private]
+networks:
+  private:
+    internal: true
+volumes:
+  state: {}

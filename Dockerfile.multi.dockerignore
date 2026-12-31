@@ -1,0 +1,8 @@
+**
+!VERSION
+!LICENSE
+!NOTICE.md
+!src/
+!src/ombrebrain/
+!src/ombrebrain/**/*.py
+**/__pycache__

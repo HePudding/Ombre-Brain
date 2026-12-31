@@ -232,6 +232,8 @@ class Store:
                 return self.confirm(db, s, args["proof"])
             if name == "hold":
                 return self.hold(db, s, **args)
+            if vector is not None and (not self.embedding or not self.embedding.approved(args["query"])):
+                vector = None
             result = operate(db, s, name, args, vector)
             if name in ("archive", "correct"):
                 key = args["id"]
@@ -258,12 +260,16 @@ class Store:
 
     def leave(self, room, person):
         with self.tx() as db:
-            one(db, "SELECT 1 FROM room WHERE id=? AND owner IS NULL", room)
-            require(
-                db.execute(
-                    "UPDATE member SET ended=? WHERE room=? AND person=? AND ended IS NULL", (time.time(), room, person)
-                ).rowcount
-            )
+            member = one(
+                db,
+                """SELECT m.id FROM member m JOIN room r ON r.id=m.room
+                WHERE m.room=? AND m.person=? AND m.ended IS NULL AND r.owner IS NULL""",
+                room,
+                person,
+            )[0]
+            ended = time.time()
+            db.execute("UPDATE member SET ended=? WHERE id=?", (ended, member))
+            db.execute("UPDATE binding SET ended=? WHERE member=? AND ended IS NULL", (ended, member))
 
     def revoke(self, key):
         with self.tx() as db:

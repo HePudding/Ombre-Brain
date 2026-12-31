@@ -4,11 +4,16 @@ import http.client
 import json
 import math
 import os
+import re
+import stat
 import time
 from urllib.parse import urlsplit
 from pathlib import Path
 from .db import digest, one, require, uid
 from .recall import get, VISIBLE
+
+MAX_TRIES = 4
+DROP_JOB = "DELETE FROM job WHERE event=? AND nonce=?"
 
 
 def validate_batch(data, count):
@@ -42,19 +47,39 @@ class Provider:
             and model
         )
         self.identity = digest(base + "\n" + model)
-        self.allowed = frozenset(allow)
+        self.allowed = allow if isinstance(allow, Path) else frozenset(allow)
+
+    def _allowlist(self):
+        allowed = self.allowed
+        if not isinstance(allowed, Path):
+            return allowed
+        try:
+            mode = allowed.stat().st_mode
+            if not stat.S_ISREG(mode) or not mode & 0o444:
+                return ()
+            lines = allowed.read_text(encoding="ascii").removesuffix("\n").split("\n")
+        except (OSError, UnicodeError):
+            return ()
+        return lines if all(re.fullmatch(r"[0-9a-f]{64}", line) for line in lines) else ()
+
+    def _approved_batch(self, texts):
+        allowed = self._allowlist()
+        return all(digest(t) in allowed for t in texts)
 
     def approved(self, text):
-        return digest(text) in self.allowed
+        return self._approved_batch((text,))
 
     def embed(self, texts):
-        require(self.ready and 0 < len(texts) <= 8 and all(self.approved(t) for t in texts))
+        require(self.ready and 0 < len(texts) <= 8)
+        texts = tuple(texts)
+        body = json.dumps({"model": self.model, "input": texts})
         c = http.client.HTTPSConnection(self.base.hostname, self.base.port, timeout=6)
         try:
+            require(self._approved_batch(texts))
             c.request(
                 "POST",
                 self.base.path + "/embeddings",
-                json.dumps({"model": self.model, "input": texts}),
+                body,
                 {"Authorization": "Bearer " + self.key, "Content-Type": "application/json"},
             )
             response = c.getresponse()
@@ -63,27 +88,34 @@ class Provider:
             require(response.status == 200)
             result = json.loads(response.read(8388608))
             require(result.get("model", self.model) == self.model)
-            return validate_batch(result["data"], len(texts))
+            vectors = validate_batch(result["data"], len(texts))
         finally:
             c.close()
+        require(self._approved_batch(texts))
+        return vectors
 
 
 def configured():
     if os.getenv("OMBRE_EMBED_BACKEND") != "api" or not os.getenv("OMBRE_MULTI_ALLOW"):
         return None
-    allow = Path(os.environ["OMBRE_MULTI_ALLOW"]).read_text().splitlines()
     return Provider(
         os.environ["OMBRE_EMBED_BASE_URL"],
         os.environ["OMBRE_EMBED_MODEL"],
         os.environ.get("OMBRE_EMBED_API_KEY", ""),
-        allow,
+        Path(os.environ["OMBRE_MULTI_ALLOW"]),
     )
+
+
+def _prune_exhausted(db):
+    # The last attempt may still be in flight until its lease expires.
+    db.execute("DELETE FROM job WHERE tries>=? AND due<=?", (MAX_TRIES, time.time()))
 
 
 def enqueue(model, db, s, key, content):
     if not model or not model.approved(content):
         return False
-    if one(db, "SELECT count(*) FROM job")[0] >= 1000:
+    _prune_exhausted(db)
+    if one(db, "SELECT count(*) FROM job WHERE tries<?", MAX_TRIES)[0] >= 1000:
         return False
     if db.execute("SELECT 1 FROM profile WHERE identity<>?", (model.identity,)).fetchone():
         return False
@@ -105,6 +137,8 @@ def authorized(store, db, job):
 def drain(store, limit=100):
     model = store.embedding
     done = 0
+    with store.tx() as db:
+        _prune_exhausted(db)
     for _ in range(limit):
         if not model or not model.ready:
             break
@@ -112,20 +146,21 @@ def drain(store, limit=100):
             if db.execute("SELECT 1 FROM profile WHERE identity<>?", (model.identity,)).fetchone():
                 break
             job = db.execute(
-                "SELECT * FROM job WHERE identity=? AND tries<4 AND due<=? ORDER BY due LIMIT 1",
-                (model.identity, time.time()),
+                "SELECT * FROM job WHERE identity=? AND tries<? AND due<=? ORDER BY due LIMIT 1",
+                (model.identity, MAX_TRIES, time.time()),
             ).fetchone()
             if not job:
                 break
             ref = (job["event"], job["nonce"])
+            attempt = job["tries"] + 1
             try:
                 text = authorized(store, db, job)
             except PermissionError:
-                db.execute("DELETE FROM job WHERE event=? AND nonce=?", ref)
+                db.execute(DROP_JOB, ref)
                 continue
             db.execute(
                 "UPDATE job SET due=?,tries=tries+1 WHERE event=?",
-                (time.time() + max(30, 5 ** (job["tries"] + 1)), job["event"]),
+                (time.time() + max(30, 5**attempt), job["event"]),
             )
         try:
             from ombrebrain.storage.vector_codec import encode_vector
@@ -133,6 +168,9 @@ def drain(store, limit=100):
             vec = model.embed([text])[0]
             blob = encode_vector(vec)
         except Exception:
+            if attempt == MAX_TRIES or not model.approved(text):
+                with store.tx() as db:
+                    db.execute(DROP_JOB, ref)
             continue
         with store.tx() as db:
             if not db.execute("SELECT 1 FROM job WHERE event=? AND nonce=?", ref).fetchone():
@@ -140,15 +178,17 @@ def drain(store, limit=100):
             try:
                 authorized(store, db, job)
             except PermissionError:
-                db.execute("DELETE FROM job WHERE event=? AND nonce=?", ref)
+                db.execute(DROP_JOB, ref)
                 continue
             db.execute("INSERT OR IGNORE INTO profile VALUES (1,?,?)", (model.identity, len(vec)))
             if not db.execute(
                 "SELECT 1 FROM profile WHERE identity=? AND dimensions=?", (model.identity, len(vec))
             ).fetchone():
+                if attempt == MAX_TRIES:
+                    db.execute(DROP_JOB, ref)
                 continue
             db.execute("INSERT OR REPLACE INTO vector VALUES (?,?)", (job["event"], blob))
-            db.execute("DELETE FROM job WHERE event=? AND nonce=?", ref)
+            db.execute(DROP_JOB, ref)
             done += 1
     return done
 
@@ -172,7 +212,7 @@ def query_vector(store, token, text):
         import numpy as np
 
         vec = np.asarray(model.embed([text])[0], dtype=float)
-        if len(vec) == profile[0] and np.isfinite(vec).all() and np.linalg.norm(vec) > 0:
+        if model.approved(text) and len(vec) == profile[0] and np.isfinite(vec).all() and np.linalg.norm(vec) > 0:
             return vec / np.linalg.norm(vec)
     except Exception:
         pass

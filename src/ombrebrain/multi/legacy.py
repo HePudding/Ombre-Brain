@@ -27,6 +27,33 @@ def restore(source, dest):
         raise
 
 
+def _fields(header):
+    fields = {}
+    for line in header.split("\n"):
+        if not line.strip(" \t") or line.lstrip(" \t").startswith("#"):
+            continue
+        key, sep, raw = line.partition(":")
+        require(sep and raw.startswith((" ", "\t")) and key in ("id", "created", "archived", "status"))
+        require(key not in fields)
+        # A comment needs separating whitespace. No escapes or embedded quotes in this subset.
+        value = re.split(r"(?<=[ \t])#", raw, maxsplit=1)[0].strip(" \t")
+        scalar = re.fullmatch(r"""(['"]?)([^'"#]+)\1""", value)
+        require(scalar)
+        fields[key] = scalar[2]
+    return fields
+
+
+def _archived(fields, folders):
+    flags = {True} if "archive" in folders else set()
+    for key, yes, no in (("archived", "true", "false"), ("status", "archived", "active")):
+        if key in fields:
+            value = fields[key].lower()
+            require(value in (yes, no))
+            flags.add(value == yes)
+    require(len(flags) <= 1)
+    return True in flags
+
+
 def buckets(root):
     root = Path(root)
     require(root.is_dir() and not root.is_symlink())
@@ -41,18 +68,13 @@ def buckets(root):
         header, sep, content = raw[4:].partition("\n---\n")
         require(sep and content.strip() and len(content) <= 8192)
 
-        def field(key):
-            matches = re.findall("^" + key + r":[ \t]*(.*)$", header, re.M)
-            require(len(matches) <= 1)
-            return matches[0].strip().strip("'\"") if matches else ""
-
-        key = field("id")
+        fields = _fields(header)
+        key = fields.get("id", "")
         require(re.fullmatch(r"[a-zA-Z0-9_.:-]{1,160}", key))
-        created = field("created")
+        created = fields.get("created")
         dt = datetime.fromisoformat(created) if created else datetime.now(timezone.utc)
         stamp = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
-        archived = "archive" in folders or field("status") == "archived" or field("archived").lower() == "true"
-        yield digest(key), digest(raw), content, stamp, archived
+        yield digest(key), digest(raw), content, stamp, _archived(fields, folders)
 
 
 def migrate(store, root, agent=None, person=None, backup=None):
@@ -64,17 +86,21 @@ def migrate(store, root, agent=None, person=None, backup=None):
         if agent:
             one(db, "SELECT 1 FROM person p JOIN agent a ON a.w=p.w WHERE p.id=? AND a.id=?", person, agent)
         seen = set()
-        for key, fingerprint, content, stamp, archived in buckets(root):
+        for key, raw_digest, content, stamp, archived in buckets(root):
             require(key not in seen)
             seen.add(key)
             counts["total"] += 1
+            # The archive directory can change visibility without changing the Markdown.
+            fingerprint = "v2:" + digest(f"{int(archived)}:{raw_digest}")
             row = db.execute("SELECT * FROM legacy WHERE key=?", (key,)).fetchone()
             if row:
-                require(row["fingerprint"] == fingerprint)
                 if row["person"]:
+                    # Raw-only fingerprints are safe for deduplication, never for a first claim.
+                    require(row["fingerprint"] in (fingerprint, raw_digest))
                     require(not person or (row["person"], row["agent"]) == (person, agent))
                     counts["existing"] += 1
                     continue
+                require(row["fingerprint"] == fingerprint)
             if not person:
                 counts["unknown"] += 1
                 if backup:

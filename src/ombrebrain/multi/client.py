@@ -49,3 +49,10 @@ class Client:
         if r.get("isError", True):
             raise PermissionError("not allowed")
         return json.loads(r["content"][0]["text"])
+
+
+def exchange(token, network, bot, account, channel, port=8765, timeout=4):
+    gateway = Client.__new__(Client)
+    gateway.token, gateway.port, gateway.timeout = token, port, timeout
+    response = gateway.post("/v1/session", dict(network=network, bot=bot, account=account, channel=channel))
+    return Client(response["access_token"], port, timeout)

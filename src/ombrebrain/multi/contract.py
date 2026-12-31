@@ -1,6 +1,7 @@
 from .db import require
 
 TOOLS = {
+    "confirm": ("Confirm a personally verified account invitation in a direct client only.", {"proof": 64}),
     "hold": ("Store one experience in this channel.", {"content": 8192}),
     "read": ("Read one visible memory.", {"id": 32}),
     "breath_search": ("Search this channel.", {"query": 512}),

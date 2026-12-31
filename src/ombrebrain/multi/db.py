@@ -13,6 +13,11 @@ CREATE TABLE IF NOT EXISTS room(id TEXT PRIMARY KEY,agent TEXT NOT NULL REFERENC
 CREATE TABLE IF NOT EXISTS member(id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES room,person TEXT NOT NULL REFERENCES person,joined REAL NOT NULL,ended REAL);
 CREATE UNIQUE INDEX IF NOT EXISTS current_member ON member(room,person) WHERE ended IS NULL;
 CREATE TABLE IF NOT EXISTS credential(id TEXT PRIMARY KEY,digest TEXT NOT NULL UNIQUE,member TEXT NOT NULL REFERENCES member,dead INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS gateway(id TEXT PRIMARY KEY,digest TEXT UNIQUE,agent TEXT REFERENCES agent,network TEXT NOT NULL,bot TEXT NOT NULL,dead INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS binding(id TEXT PRIMARY KEY,gateway TEXT NOT NULL REFERENCES gateway,account TEXT NOT NULL,channel TEXT NOT NULL,member TEXT NOT NULL REFERENCES member,proof TEXT UNIQUE,until REAL,confirmed REAL,ended REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS one_binding ON binding(gateway,account,channel) WHERE confirmed IS NOT NULL AND ended IS NULL;
+CREATE TABLE IF NOT EXISTS session(digest TEXT PRIMARY KEY,binding TEXT NOT NULL REFERENCES binding,expires REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS expiry ON session(expires);
 CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,room TEXT NOT NULL REFERENCES room,speaker TEXT NOT NULL REFERENCES person,content TEXT NOT NULL,created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS chronology ON event(room,seq);
 CREATE TABLE IF NOT EXISTS audience(member TEXT REFERENCES member,event TEXT REFERENCES event(id) ON DELETE CASCADE, PRIMARY KEY(member,event));
@@ -99,12 +104,87 @@ class Store:
             db.execute("INSERT INTO credential(id,digest,member) VALUES (?,?,?)", (key, digest(token), member))
         return key, token
 
+    def gateway(self, agent, network, bot):
+        token = secrets.token_urlsafe(32)
+        return self.create(
+            "INSERT INTO gateway(id,digest,agent,network,bot) VALUES (?,?,?,?,?)", digest(token), agent, network, bot
+        ), token
+
+    def invite(self, gateway, person, account, channel, room=None):
+        key, proof = uid(), secrets.token_urlsafe(32)
+        with self.tx() as db:
+            agent = one(db, "SELECT agent FROM gateway WHERE id=? AND dead=0", gateway)[0]
+            require(bool(room) == (channel != "direct") and account and channel)
+            if room:
+                one(db, "SELECT 1 FROM room WHERE id=? AND owner IS NULL", room)
+            member = self._member(db, agent, person, room)
+            db.execute(
+                "INSERT INTO binding VALUES (?,?,?,?,?,?,?,NULL,NULL)",
+                (key, gateway, account, channel, member, digest(proof), time.time() + 600),
+            )
+        return key, proof
+
+    def unbind(self, binding):
+        with self.tx() as db:
+            require(
+                db.execute("UPDATE binding SET ended=? WHERE id=? AND ended IS NULL", (time.time(), binding)).rowcount
+            )
+
+    def confirm(self, db, s, proof):
+        require(s["owner"] and s["source"] == "direct")
+        require(
+            db.execute(
+                """UPDATE binding SET confirmed=?,proof=NULL WHERE proof=? AND until>? AND ended IS NULL
+        AND member IN (SELECT m.id FROM member m JOIN room r ON m.room=r.id WHERE m.ended IS NULL AND m.person=? AND r.agent=?)""",
+                (time.time(), digest(proof), time.time(), s["person"], s["agent"]),
+            ).rowcount
+        )
+        return {"confirmed": True}
+
+    def exchange(self, token, network, bot, account, channel):
+        require(all(isinstance(x, str) and 0 < len(x) <= 256 for x in (network, bot, account, channel)))
+        with self.tx() as db:
+            binding = one(
+                db,
+                """SELECT b.id FROM gateway g JOIN binding b ON b.gateway=g.id JOIN member m ON b.member=m.id JOIN room r ON m.room=r.id
+            WHERE g.digest=? AND g.network=? AND g.bot=? AND g.dead=0 AND b.account=? AND b.channel=? AND b.confirmed IS NOT NULL AND b.ended IS NULL AND m.ended IS NULL AND r.agent=g.agent""",
+                digest(token),
+                network,
+                bot,
+                account,
+                channel,
+            )[0]
+            db.execute("DELETE FROM session WHERE expires<=?", (time.time(),))
+            require(one(db, "SELECT count(*) FROM session WHERE binding=?", binding)[0] < 256)
+            bearer = secrets.token_urlsafe(32)
+            db.execute("INSERT INTO session VALUES (?,?,?)", (digest(bearer), binding, time.time() + 60))
+            return {"access_token": bearer, "expires_in": 60}
+
     def auth(self, db, token):
+        h = digest(token)
+        cred = db.execute("SELECT id FROM credential WHERE digest=?", (h,)).fetchone()
+        if cred:
+            return self.principal(db, cred[0], "direct")
+        return self.principal(
+            db, one(db, "SELECT binding FROM session WHERE digest=? AND expires>?", h, time.time())[0], "gateway"
+        )
+
+    def principal(self, db, issuer, source):
+        if source == "direct":
+            member = one(db, "SELECT member FROM credential WHERE id=? AND dead=0", issuer)[0]
+        else:
+            member = one(
+                db,
+                """SELECT b.member FROM binding b JOIN gateway g ON g.id=b.gateway JOIN member m ON m.id=b.member JOIN room r ON m.room=r.id
+            WHERE b.id=? AND b.confirmed IS NOT NULL AND b.ended IS NULL AND g.dead=0 AND r.agent=g.agent""",
+                issuer,
+            )[0]
         return one(
             db,
-            """SELECT m.*,r.agent,c.id AS issuer FROM credential c JOIN member m ON c.member=m.id JOIN room r ON r.id=m.room
-        WHERE c.dead=0 AND c.digest=? AND m.ended IS NULL""",
-            digest(token),
+            "SELECT m.*,r.agent,r.owner,? AS issuer,? AS source FROM member m JOIN room r ON r.id=m.room WHERE m.id=? AND m.ended IS NULL",
+            issuer,
+            source,
+            member,
         )
 
     def hold(self, db, s, content):
@@ -122,6 +202,8 @@ class Store:
         validate(name, args)
         with self.tx() as db:
             s = self.auth(db, token)
+            if name == "confirm":
+                return self.confirm(db, s, args["proof"])
             if name == "hold":
                 return self.hold(db, s, **args)
             sql = "SELECT e.id,e.content,e.speaker,e.created FROM audience a JOIN event e ON e.id=a.event WHERE a.member=? AND e.room=?"
@@ -136,3 +218,34 @@ class Store:
                     )
                 ]
             }
+
+    def group(self, agent, name):
+        return self.create("INSERT INTO room VALUES (?,?,?,NULL)", agent, name)
+
+    def join(self, room, person):
+        with self.tx() as db:
+            one(
+                db,
+                "SELECT 1 FROM room r JOIN agent a ON r.agent=a.id JOIN person p ON a.w=p.w WHERE r.id=? AND r.owner IS NULL AND p.id=?",
+                room,
+                person,
+            )
+            key = uid()
+            db.execute("INSERT INTO member VALUES (?,?,?,?,NULL)", (key, room, person, time.time()))
+            return key
+
+    def leave(self, room, person):
+        with self.tx() as db:
+            one(db, "SELECT 1 FROM room WHERE id=? AND owner IS NULL", room)
+            require(
+                db.execute(
+                    "UPDATE member SET ended=? WHERE room=? AND person=? AND ended IS NULL", (time.time(), room, person)
+                ).rowcount
+            )
+
+    def revoke(self, key):
+        with self.tx() as db:
+            require(
+                db.execute("UPDATE credential SET dead=1 WHERE id=?", (key,)).rowcount
+                or db.execute("UPDATE gateway SET dead=1 WHERE id=?", (key,)).rowcount
+            )

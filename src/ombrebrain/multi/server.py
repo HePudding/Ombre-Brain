@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             h = self.headers
-            require("Origin" not in h and self.path == "/mcp")
+            require("Origin" not in h and self.path in ("/mcp", "/v1/session"))
             require(len(h.get_all("Authorization", [])) == 1 and h["Authorization"].startswith("Bearer "))
             require(
                 h.get_content_type() == "application/json"
@@ -61,6 +61,8 @@ class Handler(BaseHTTPRequestHandler):
             require(0 < size <= 131072)
             token = h["Authorization"][7:]
             store = self.server.store
+            if self.path == "/v1/session":
+                return self.reply(200, store.exchange(token, **json.loads(self.rfile.read(size))))
             with store.tx() as db:
                 store.auth(db, token)
             payload = json.loads(self.rfile.read(size))
